@@ -18,6 +18,8 @@ Assets/_Recovery.meta
 
 # Unity generated files
 sysinfo.txt
+Assets/Resources/PerformanceTestRun*.json
+Assets/Resources/PerformanceTestRun*.json.meta
 *.log
 *.stackdump
 *.pidb

@@ -1,9 +1,12 @@
 using UnityEngine;
 using TMPro;
 using System.Collections;
-using System.Collections.Generic; // List 需要用到這個
+using System.Collections.Generic;
+using System.Linq;
 using UnityEngine.UI;
 using UnityEngine.SceneManagement;
+using UnityEngine.EventSystems;
+using NCoinPoker.Core;
 
 public class GameManager : MonoBehaviour
 {
@@ -33,12 +36,10 @@ public class GameManager : MonoBehaviour
     [Header("UI 按鈕控制")]
     public GameObject dealButtonObj;       // 發牌 / 下一階段按鈕
     public GameObject bettingButtonsGroup; // 下注按鈕面板 (Call, Raise, Fold)
-public GameObject[] aiSeatObjects;
-public TextMeshProUGUI[] aiChipsTexts;
-public GameObject gameOverPanel;
-// 🌟 新增這個變數：用來記錄目前大家必須跟注的目標金額（預設為底注 50）
+    public GameObject[] aiSeatObjects;
+    public TextMeshProUGUI[] aiChipsTexts;
+    public GameObject gameOverPanel;
     public int currentTableBet = 50;
-// 🌟 新增這個陣列，用來裝每個 AI 旁邊的狀態文字
     public TextMeshProUGUI[] aiActionTexts;
 
     [Header("Raise UI")]
@@ -46,20 +47,19 @@ public GameObject gameOverPanel;
     public Button raiseButton;            // 加注按鈕
     public TextMeshProUGUI raiseValueText; // 顯示拉桿數值的文字
 
-[Header("Game End UI")]
-public GameObject gameEndPanel;    // 結算面板
-public TextMeshProUGUI gameEndText; // 結算文字
+    [Header("Game End UI")]
+    public GameObject gameEndPanel;    // 結算面板
+    public TextMeshProUGUI gameEndText; // 結算文字
 
-[Header("Dealer & Blinds System")]
+    [Header("Dealer & Blinds System")]
     public int dealerIndex = -1;      // 莊家位置 (-1代表遊戲還沒開始)
     public int smallBlindAmount = 25; // 小盲注金額
     public int bigBlindAmount = 50;   // 大盲注金額
     public int currentTurnIndex = 0;  // 記錄現在輪到誰講話 (0=玩家, 1~N=AI)
 
-[Header("Player Actions UI")]
+    [Header("Player Actions UI")]
     public Button callButton;     // 跟注按鈕 (Follow / Call)
     public Button foldButton;     // 棄牌按鈕 (Give up / Fold)
-    // (你原本應該已經有 raiseButton 和 raiseSlider 了，留著就好)
 
     [Header("Pause Menu & Guide UI")]
     public GameObject pauseMenuPanel; // 暫停選單面板
@@ -67,86 +67,125 @@ public TextMeshProUGUI gameEndText; // 結算文字
 
     // 回合計數器
     public int playersActedThisRound = 0;
+
+    private readonly HashSet<int> pendingActionSeats = new HashSet<int>();
+    private readonly HashSet<int> handSeats = new HashSet<int>();
+    private readonly List<Card> communityCards = new List<Card>(5);
+    private readonly List<Card[]> playerHoleCards = new List<Card[]>();
+    private Deck runtimeDeck;
+    private GameMode gameMode = GameMode.PlayerVsAI;
+    private Coroutine aiTurnCoroutine;
+    private bool isResolvingRound;
+    private bool isDealingCards;
+    private GameObject passAndPlayOverlay;
+    private TextMeshProUGUI passAndPlayText;
+    private int pendingPassAndPlaySeat = -1;
+    private TextMeshProUGUI[] seatNameTexts;
+    private Image[] seatBackgroundImages;
+    private Color[] seatDefaultColors;
+    private readonly Dictionary<int, string> latestSeatActions = new Dictionary<int, string>();
+    private readonly Dictionary<int, CardSlotLayout> originalCardLayouts = new Dictionary<int, CardSlotLayout>();
+    private bool cardLayoutsCached;
+    private bool holeCardClickHandlersBound;
+    private readonly Color activeSeatColor = new Color(0.34f, 0.48f, 0.62f, 0.42f);
+
     // ==========================================
     // 2. 初始化與重置 (Initialization)
     // ==========================================
-    
+
     void Start()
     {
-        playerList.Clear();
-        
-        // 1. 加入玩家
-        playerList.Add(new Player("You", 3000, false));
+        gameMode = MainMenuController.selectedGameMode;
+        SetupPlayers();
+        CacheCardLayouts();
+        EnsureHoleCardClickHandlers();
+        CacheSeatListReferences();
+        ConfigureSeatVisibility();
+        for (int i = 0; i < deck.Length; i++) deck[i] = i;
+        ResetTable();
+    }
 
-        // 2. 根據主選單傳來的靜態變數，動態加入 AI
-        int count = MainMenuController.aiCount;
-        for (int i = 0; i < count; i++)
+    private void SetupPlayers()
+    {
+        playerList.Clear();
+
+        if (gameMode == GameMode.LocalMultiplayer)
+        {
+            int localCount = Mathf.Clamp(MainMenuController.localPlayerCount, 2, 6);
+            for (int i = 0; i < localCount; i++)
+            {
+                playerList.Add(new Player("Player " + (i + 1), 3000, false));
+            }
+            return;
+        }
+
+        playerList.Add(new Player("You", 3000, false));
+        int aiCount = Mathf.Clamp(MainMenuController.aiCount, 1, 6);
+        for (int i = 0; i < aiCount; i++)
         {
             playerList.Add(new Player("AI " + (i + 1), 3000, true));
         }
+    }
 
-        // 1. 先把 6 個座位全部隱藏
-foreach (GameObject seat in aiSeatObjects) 
-{
-    if(seat != null) seat.SetActive(false);
-}
+    private void ConfigureSeatVisibility()
+    {
+        CacheSeatListReferences();
 
-// 2. 根據人數打開座位
-count = MainMenuController.aiCount;
-for (int i = 0; i < count; i++)
-{
-    if(aiSeatObjects[i] != null) aiSeatObjects[i].SetActive(true);
-}
+        if (aiSeatObjects != null)
+        {
+            foreach (GameObject seat in aiSeatObjects)
+            {
+                if (seat != null) seat.SetActive(false);
+            }
 
-        // 後面原本的初始化邏輯...
-        for (int i = 0; i < 52; i++) deck[i] = i;
-        ResetTable();
+            int visibleRows = gameMode == GameMode.LocalMultiplayer ? playerList.Count : Mathf.Max(0, playerList.Count - 1);
+            for (int i = 0; i < visibleRows && i < aiSeatObjects.Length; i++)
+            {
+                if (aiSeatObjects[i] != null) aiSeatObjects[i].SetActive(true);
+            }
+        }
+
+        UpdateSeatListDisplay();
     }
 
     // 🌟 處理莊家輪替與強制扣款盲注
     public void SetRolesAndPayBlinds()
     {
-        int totalPlayers = MainMenuController.aiCount + 1; // 玩家(1) + 參與的AI數量
-
-        // 1. 移動莊家按鈕 (順時針換下一個人當莊家)
-        dealerIndex = (dealerIndex + 1) % totalPlayers;
-
-        // 2. 決定小盲 (SB) 與大盲 (BB) 的位置
-        int sbIndex = (dealerIndex + 1) % totalPlayers;
-        int bbIndex = (dealerIndex + 2) % totalPlayers;
-
-        // 3. 強制扣款 (小盲注)
-        if (playerList[sbIndex].chips >= smallBlindAmount)
+        List<int> activeSeats = GetSeatsWithChips();
+        if (activeSeats.Count < 2)
         {
-            playerList[sbIndex].chips -= smallBlindAmount;
-            pot += smallBlindAmount;
-            Debug.Log("💧 " + playerList[sbIndex].playerName + " 被迫付了小盲注 $" + smallBlindAmount);
-            
-            // 如果小盲是 AI，更新他的 UI 文字
-            if (sbIndex != 0 && aiActionTexts[sbIndex - 1] != null) 
-                aiActionTexts[sbIndex - 1].text = "<color=#FFFF00>SB ($25)</color>";
+            CheckGameOver();
+            return;
         }
 
-        // 4. 強制扣款 (大盲注)
-        if (playerList[bbIndex].chips >= bigBlindAmount)
+        dealerIndex = GetNextSeatWithChips(dealerIndex);
+        int smallBlindIndex;
+        int bigBlindIndex;
+
+        if (activeSeats.Count == 2)
         {
-            playerList[bbIndex].chips -= bigBlindAmount;
-            pot += bigBlindAmount;
-            Debug.Log("💧 " + playerList[bbIndex].playerName + " 被迫付了大盲注 $" + bigBlindAmount);
-            
-            // 如果大盲是 AI，更新他的 UI 文字
-            if (bbIndex != 0 && aiActionTexts[bbIndex - 1] != null) 
-                aiActionTexts[bbIndex - 1].text = "<color=#FFA500>BB ($50)</color>";
+            smallBlindIndex = dealerIndex;
+            bigBlindIndex = GetNextSeatWithChips(smallBlindIndex);
+        }
+        else
+        {
+            smallBlindIndex = GetNextSeatWithChips(dealerIndex);
+            bigBlindIndex = GetNextSeatWithChips(smallBlindIndex);
         }
 
-        // 5. 設定本局「最低過路費」起始值就是大盲注的錢
-        currentTableBet = bigBlindAmount;
+        PostBlind(smallBlindIndex, smallBlindAmount, "SB");
+        PostBlind(bigBlindIndex, bigBlindAmount, "BB");
 
-        // 6. 決定誰第一個發言 (翻牌前，是大盲注的下一個人先講話)
-        currentTurnIndex = (bbIndex + 1) % totalPlayers;
-
-        // 更新畫面上的籌碼
+        currentTableBet = Mathf.Max(playerList[smallBlindIndex].currentBet, playerList[bigBlindIndex].currentBet);
+        currentTurnIndex = GetNextActiveSeat(bigBlindIndex);
         UpdateMoneyUI();
+    }
+
+    private void PostBlind(int seatIndex, int amount, string label)
+    {
+        int paid = playerList[seatIndex].PayAdditional(amount);
+        pot += paid;
+        SetSeatActionText(seatIndex, $"<color=#FFFF00>{label} (${paid})</color>");
     }
 
     // 🌟 鎖定或解鎖玩家面板
@@ -161,156 +200,201 @@ for (int i = 0; i < count; i++)
     // 🌟 每一輪發牌後，呼叫這個來開始新一輪的下注
     public void StartBettingRound()
     {
-        if (bettingButtonsGroup != null) bettingButtonsGroup.SetActive(true); // 顯示下注按鈕
+        if (isResolvingRound) return;
+        if (bettingButtonsGroup != null) bettingButtonsGroup.SetActive(true);
+        SetPlayerButtonsInteractable(false);
+
+        bool isPreFlop = currentState == GameState.PreFlop;
+        if (!isPreFlop)
+        {
+            foreach (Player player in playerList)
+            {
+                player.ResetForBettingRound();
+            }
+            currentTableBet = 0;
+            currentTurnIndex = GetNextActiveSeat(dealerIndex);
+        }
+
+        pendingActionSeats.Clear();
+        foreach (int seatIndex in GetActiveSeatsForAction())
+        {
+            pendingActionSeats.Add(seatIndex);
+        }
+
         playersActedThisRound = 0;
-        SetPlayerButtonsInteractable(false); // 一開始先鎖住玩家按鈕
         ProcessNextTurn();
     }
 
     // 🌟 判斷現在輪到誰講話
     public void ProcessNextTurn()
     {
-        int totalPlayers = MainMenuController.aiCount + 1;
+        if (isResolvingRound || isDealingCards) return;
 
-        // 檢查這回合是不是大家都表態過了？
-        if (playersActedThisRound >= totalPlayers)
+        int remaining = CountNotFoldedPlayers();
+        if (remaining <= 1)
         {
-            OnNextStageButtonClick(); // 大家都講完話了，推進遊戲狀態 (發公牌)
+            AwardCurrentPotToLastPlayer();
             return;
         }
 
-        // 如果這個人破產了或棄牌了，直接跳過他
-        if (playerList[currentTurnIndex].chips <= 0 || playerList[currentTurnIndex].isFolded)
+        if (pendingActionSeats.Count == 0)
         {
-            EndTurn();
+            AdvanceAfterBettingRound();
             return;
         }
 
-        // 判斷身分
-        if (currentTurnIndex == 0)
+        currentTurnIndex = FindNextPendingSeat(currentTurnIndex);
+        if (currentTurnIndex < 0)
         {
-            // 👤 輪到玩家發言！
-            SetPlayerButtonsInteractable(true); 
-            UpdateRaiseUI(); // 確保拉桿數值正確
+            AdvanceAfterBettingRound();
+            return;
+        }
+
+        UpdateMoneyUI();
+
+        if (IsHumanControlledSeat(currentTurnIndex))
+        {
+            if (resultText != null) resultText.text = playerList[currentTurnIndex].playerName + "'s turn";
+            if (gameMode == GameMode.LocalMultiplayer)
+            {
+                PrepareMultiplayerPlayerTurn(currentTurnIndex);
+            }
+            else
+            {
+                UpdateHoleCardVisibility(currentTurnIndex);
+                SetPlayerButtonsInteractable(true);
+                UpdateRaiseUI();
+            }
         }
         else
         {
-            // 🤖 輪到 AI 發言！給他 1 秒鐘的思考時間再做決定
-            StartCoroutine(AITurnDelay(currentTurnIndex)); 
+            HidePassAndPlayOverlay();
+            UpdateHoleCardVisibility(-1);
+            SetPlayerButtonsInteractable(false);
+            aiTurnCoroutine = StartCoroutine(AITurnDelay(currentTurnIndex));
         }
     }
 
     // 🌟 AI 的假裝思考延遲
     IEnumerator AITurnDelay(int aiIndex)
     {
-        yield return new WaitForSeconds(1.0f); // 停頓 1 秒
-        SingleAITurn(aiIndex);                 // AI 做出決定
-        EndTurn();                             // 結束 AI 回合
+        yield return new WaitForSeconds(1.0f);
+        SingleAITurn(aiIndex);
+        EndTurn();
     }
 
     // 🌟 結束當前回合，換下一個人
     public void EndTurn()
     {
-        int totalPlayers = MainMenuController.aiCount + 1;
-        playersActedThisRound++;                               // 講話人數 +1
-        currentTurnIndex = (currentTurnIndex + 1) % totalPlayers; // 順時針換下一個人
-        ProcessNextTurn();                                     // 呼叫下一個
+        ResetMultiplayerCardPresentation();
+
+        if (currentTurnIndex >= 0)
+        {
+            pendingActionSeats.Remove(currentTurnIndex);
+            playersActedThisRound++;
+            currentTurnIndex = GetNextActiveSeat(currentTurnIndex);
+        }
+
+        SetPlayerButtonsInteractable(false);
+        UpdateMoneyUI();
+        ProcessNextTurn();
     }
+
     void ResetTable()
     {
         currentState = GameState.Start;
-        resultText.text = "Click to start a new game";
-        
-        // 蓋牌並隱藏
-        foreach (var card in tableCards)
-        {
-            card.sprite = cardBackSprite;
-            card.gameObject.SetActive(false);
-        }
-        
-        // 經濟與 UI 重置
-        pot = 0;                
-        UpdateMoneyUI();        
+        isResolvingRound = false;
+        isDealingCards = false;
+        pendingActionSeats.Clear();
+        currentTableBet = 0;
+        pot = 0;
+        RestoreAllHoleCardLayouts();
 
-// 🌟 新增：把所有 AI 的狀態文字清空
-        for (int i = 0; i < aiActionTexts.Length; i++)
+        if (resultText != null) resultText.text = "Click to start a new game";
+
+        if (tableCards != null)
         {
-            if (aiActionTexts[i] != null)
+            foreach (Image card in tableCards)
             {
-                aiActionTexts[i].text = "";
+                if (card == null) continue;
+                card.sprite = cardBackSprite;
+                card.gameObject.SetActive(false);
             }
         }
 
-        // 按鈕狀態重置：顯示發牌按鈕，隱藏下注按鈕
-        dealButtonObj.SetActive(true);        
-        bettingButtonsGroup.SetActive(false); 
+        ClearSeatActionTexts();
+        if (dealButtonObj != null) dealButtonObj.SetActive(true);
+        if (bettingButtonsGroup != null) bettingButtonsGroup.SetActive(false);
+        if (gameOverPanel != null) gameOverPanel.SetActive(false);
+        if (gameEndPanel != null) gameEndPanel.SetActive(false);
+        HidePassAndPlayOverlay();
 
-        CheckGameOver(); // 每次重置桌面時都檢查一次遊戲結束條件
+        foreach (Player player in playerList)
+        {
+            player.ResetForHand();
+        }
+
+        ConfigureSeatVisibility();
+        UpdateMoneyUI();
+        CheckGameOver();
     }
 
-   void UpdateMoneyUI()
+    void UpdateMoneyUI()
     {
-        // 1. 更新你的錢
-        if (playerMoneyText != null)
+        UpdateTopPlayerInfo();
+        UpdateSeatListDisplay();
+
+        if (computerMoneyText != null && playerList.Count > 1 && !IsAiChipsText(computerMoneyText))
         {
-            playerMoneyText.text = "Your Chips: $" + playerList[0].chips;
-        }
-        
-        // 🌟 2. 迴圈更新所有「有上桌」的 AI 的錢
-        int aiCount = MainMenuController.aiCount;
-        for (int i = 0; i < aiCount; i++)
-        {
-            if (aiChipsTexts[i] != null)
-            {
-                // playerList[0] 是你，所以 AI 1 在名單裡是 playerList[1]
-                // 陣列的索引是 i，對應的名單位置是 i + 1
-                aiChipsTexts[i].text = "$" + playerList[i + 1].chips;
-            }
-        }
-        
-        // 3. 更新底池
-        if (potText != null) 
-        {
-            potText.text = "Pot: $" + pot;
+            int infoSeat = gameMode == GameMode.LocalMultiplayer ? GetCurrentInfoSeat() : 1;
+            computerMoneyText.text = infoSeat >= 0 && infoSeat < playerList.Count ? "$" + playerList[infoSeat].chips : "";
         }
 
-        UpdateRaiseUI(); // 每次錢包更新後都檢查一次加注 UI 的狀態
+        if (potText != null) potText.text = "Pot: $" + pot;
+        UpdateRaiseUI();
     }
 
-// 🌟 更新拉桿狀態與極限值
+    // 🌟 更新拉桿狀態與極限值
     public void UpdateRaiseUI()
     {
         if (raiseSlider == null || raiseButton == null) return;
 
-        int minRaise = currentTableBet + 50; 
-
-        // 判斷玩家錢包是否足夠支付最低加注額
-        if (playerList[0].chips < minRaise)
+        int seatIndex = GetManualInputSeat();
+        if (seatIndex < 0 || seatIndex >= playerList.Count || !pendingActionSeats.Contains(seatIndex))
         {
             raiseSlider.interactable = false;
             raiseButton.interactable = false;
-            if (raiseValueText != null) raiseValueText.text = "Not enough chips";
+            if (raiseValueText != null) raiseValueText.text = "";
+            return;
         }
-        else
+
+        Player actor = playerList[seatIndex];
+        int maxTotalBet = actor.currentBet + actor.chips;
+        int minRaise = currentTableBet == 0 ? bigBlindAmount : currentTableBet + bigBlindAmount;
+
+        if (maxTotalBet <= currentTableBet || maxTotalBet < minRaise)
         {
-            raiseSlider.interactable = true;
-            raiseButton.interactable = true;
-            raiseSlider.minValue = minRaise;
-            raiseSlider.maxValue = playerList[0].chips; // 最高可以 All-in
-            
-            // 確保拉桿目前的值不會低於下限
-            if (raiseSlider.value < minRaise) raiseSlider.value = minRaise;
-            
-            UpdateRaiseValueText(); 
+            raiseSlider.interactable = false;
+            raiseButton.interactable = false;
+            if (raiseValueText != null) raiseValueText.text = maxTotalBet > currentTableBet ? "All-in only" : "Not enough chips";
+            return;
         }
+
+        raiseSlider.interactable = true;
+        raiseButton.interactable = true;
+        raiseSlider.minValue = minRaise;
+        raiseSlider.maxValue = maxTotalBet;
+        if (raiseSlider.value < minRaise) raiseSlider.value = minRaise;
+        if (raiseSlider.value > maxTotalBet) raiseSlider.value = maxTotalBet;
+        UpdateRaiseValueText();
     }
 
     // 🌟 即時更新拉桿上的數字文字
     public void UpdateRaiseValueText()
     {
-        if (raiseValueText != null && raiseSlider.interactable)
+        if (raiseValueText != null && raiseSlider != null && raiseSlider.interactable)
         {
-            raiseValueText.text = "Raise to $" + raiseSlider.value.ToString("0"); 
+            raiseValueText.text = "Raise to $" + raiseSlider.value.ToString("0");
         }
     }
 
@@ -318,170 +402,487 @@ for (int i = 0; i < count; i++)
     // 暫停與教學選單功能
     // ==========================================
 
-    // 🌟 打開暫停選單並凍結時間
     public void PauseGame()
     {
         if (pauseMenuPanel != null) pauseMenuPanel.SetActive(true);
-        
-        // 將時間縮放設為 0，這會完美凍結 AI 的計時器和所有動畫
-        Time.timeScale = 0f; 
+        Time.timeScale = 0f;
     }
 
-    // 🌟 關閉暫停選單並恢復時間
     public void ResumeGame()
     {
         if (pauseMenuPanel != null) pauseMenuPanel.SetActive(false);
-        if (guidePanel != null) guidePanel.SetActive(false); // 確保教學面板也關閉
-        
-        // 恢復正常時間
-        Time.timeScale = 1f; 
+        if (guidePanel != null) guidePanel.SetActive(false);
+        Time.timeScale = 1f;
     }
 
-    // 🌟 顯示牌型教學圖片
     public void ShowGuide()
     {
         if (guidePanel != null) guidePanel.SetActive(true);
     }
 
-    // 🌟 關閉牌型教學圖片
     public void HideGuide()
     {
         if (guidePanel != null) guidePanel.SetActive(false);
     }
 
-    // 🌟 退出到主畫面
     public void QuitToMainMenu()
     {
-        // ⚠️ 極度重要：換場景前一定要把時間恢復，否則主畫面的動畫和運算也會被凍結！
-        Time.timeScale = 1f; 
-        
-        UnityEngine.SceneManagement.SceneManager.LoadScene("MainMenu"); // 確保引號內是你主畫面的 Scene 名稱
+        Time.timeScale = 1f;
+        SceneManager.LoadScene("MainMenu");
     }
 
     // ==========================================
     // 3. UI 按鈕互動功能 (Button Events)
     // ==========================================
 
-    // 🌟 玩家點擊「跟注 (Call)」
     public void OnCallButton()
     {
         if (currentState == GameState.End) return;
-        int betAmount = currentTableBet;
+        if (IsPassAndPlayOverlayActive()) return;
+        int seatIndex = GetManualInputSeat();
+        if (seatIndex < 0) return;
 
-        // 情況 1：錢足夠，正常扣款
-        if (playerList[0].chips >= betAmount)
-        {
-            playerList[0].chips -= betAmount;
-            pot += betAmount;
-        }
-        else
-        {
-            // 情況 2：錢不夠就直接 All-In (全下)
-            pot += playerList[0].chips;
-            playerList[0].chips = 0;
-        }
-
-        UpdateMoneyUI();
-
-        // 🌟 核心修改：不再呼叫 AITurn，而是結束回合，讓系統傳給下一個人
+        Player actor = playerList[seatIndex];
+        int paid = actor.PayTo(currentTableBet);
+        pot += paid;
+        SetSeatActionText(seatIndex, FormatCallAction(actor, paid));
         EndTurn();
     }
 
-    // 🌟 玩家點擊「棄牌 (Fold)」
     public void OnFoldButton()
     {
         if (currentState == GameState.End) return;
+        if (IsPassAndPlayOverlayActive()) return;
+        int seatIndex = GetManualInputSeat();
+        if (seatIndex < 0) return;
 
-        // 統一使用 isFolded 變數
-        playerList[0].isFolded = true; 
-        
-        // 鎖住玩家介面，因為這局你已經出局了
-        SetPlayerButtonsInteractable(false);
-
-        // 🌟 核心修改：不要直接跳到 GameState.End，而是讓剩下的 AI 把這局玩完
+        playerList[seatIndex].Fold();
+        SetSeatActionText(seatIndex, "<color=#808080>Fold</color>");
         EndTurn();
     }
 
-    // 🌟 玩家點擊「加注 (Raise)」
     public void OnRaiseButton()
     {
-        if (currentState == GameState.End) return;
+        if (currentState == GameState.End || raiseSlider == null) return;
+        if (IsPassAndPlayOverlayActive()) return;
+        int seatIndex = GetManualInputSeat();
+        if (seatIndex < 0) return;
 
-        int raiseAmount = (int)raiseSlider.value;
-
-        // 玩家扣錢並把錢丟入底池
-        playerList[0].chips -= raiseAmount;
-        pot += raiseAmount;
-        
-        // 把全場的跟注標準拉高
-        currentTableBet = raiseAmount;
-
-        Debug.Log("👤 Player Raised! Table bet is now $" + currentTableBet);
-        UpdateMoneyUI();
-
-        // 🌟 核心修改：結束回合，讓 AI 去面對你拉高的過路費
+        int targetBet = Mathf.RoundToInt(raiseSlider.value);
+        ApplyBetOrRaise(seatIndex, targetBet, true);
         EndTurn();
     }
-    
-// 🌟 單一 AI 的決策大腦 (沒有 for 迴圈了)
+
     void SingleAITurn(int i)
     {
-        int currentScore = EvaluatePlayerHand(i);
-        int bluff = UnityEngine.Random.Range(0, 800); 
-        int totalConfidence = currentScore + bluff; 
+        if (i <= 0 || i >= playerList.Count || playerList[i].isFolded) return;
 
-        if (totalConfidence < 1500)
+        Player actor = playerList[i];
+        int callCost = Mathf.Max(0, currentTableBet - actor.currentBet);
+        int confidence = EstimateSeatStrength(i) + UnityEngine.Random.Range(-15, 26);
+        bool expensiveCall = callCost > Mathf.Max(bigBlindAmount, actor.chips / 4);
+
+        if (callCost > 0 && confidence < 35 && expensiveCall)
         {
-            // 【棄牌】
-            playerList[i].isFolded = true;
-            Debug.Log("" + playerList[i].playerName + " Folded!");
-            if (aiActionTexts[i - 1] != null) aiActionTexts[i - 1].text = "<color=#808080>Fold</color>";
+            actor.Fold();
+            SetSeatActionText(i, "<color=#808080>Fold</color>");
+            return;
         }
-        else if (totalConfidence >= 1500 && totalConfidence < 4000) 
+
+        bool canRaise = actor.currentBet + actor.chips > currentTableBet + bigBlindAmount;
+        if (confidence >= 75 && canRaise)
         {
-            // 【跟注】
-            int callAmount = Mathf.Min(playerList[i].chips, currentTableBet);
-            playerList[i].chips -= callAmount;
-            pot += callAmount;
-            Debug.Log("" + playerList[i].playerName + " Called $" + callAmount);
-            if (aiActionTexts[i - 1] != null) aiActionTexts[i - 1].text = "<color=#FFFFFF>Call $" + callAmount + "</color>";
+            int raiseTarget = currentTableBet + UnityEngine.Random.Range(bigBlindAmount, bigBlindAmount * 3 + 1);
+            ApplyBetOrRaise(i, raiseTarget, true);
+            return;
+        }
+
+        int paid = actor.PayTo(currentTableBet);
+        pot += paid;
+        SetSeatActionText(i, FormatCallAction(actor, paid));
+    }
+
+    private void ApplyBetOrRaise(int seatIndex, int targetBet, bool allowRaise)
+    {
+        Player actor = playerList[seatIndex];
+        int previousTableBet = currentTableBet;
+        targetBet = Mathf.Clamp(targetBet, currentTableBet, actor.currentBet + actor.chips);
+        int paid = actor.PayTo(targetBet);
+        pot += paid;
+
+        if (allowRaise && actor.currentBet > previousTableBet)
+        {
+            currentTableBet = actor.currentBet;
+            ResetPendingActionAfterRaise(seatIndex);
+            SetSeatActionText(seatIndex, actor.chips <= 0 ? "All-in $" + actor.currentBet : "Raise $" + actor.currentBet);
         }
         else
         {
-            // 【加注】
-            int extraBet = UnityEngine.Random.Range(20, 80); 
-            int raiseAmount = currentTableBet + extraBet;
-            raiseAmount = Mathf.Min(playerList[i].chips, raiseAmount);
-
-            playerList[i].chips -= raiseAmount;
-            pot += raiseAmount;
-            currentTableBet = raiseAmount; 
-
-            Debug.Log("" + playerList[i].playerName + " Raised! Table bet is now $" + currentTableBet);
-            if (aiActionTexts[i - 1] != null) aiActionTexts[i - 1].text = "<color=#FF0000>Raise! ($" + raiseAmount + ")</color>";
+            SetSeatActionText(seatIndex, FormatCallAction(actor, paid));
         }
-
-        UpdateMoneyUI();
     }
-    
 
-    // 🔘 退出遊戲
     public void OnQuitButton()
     {
-        #if UNITY_EDITOR
+#if UNITY_EDITOR
         UnityEditor.EditorApplication.isPlaying = false;
-        #endif
+#endif
         Application.Quit();
     }
 
-    // 🔘 推進遊戲狀態 (根據目前狀態決定要發什麼牌)
     public void OnNextStageButtonClick()
     {
+        if (isDealingCards) return;
+
         switch (currentState)
         {
             case GameState.Start:
                 StartCoroutine(StartNewGame());
                 break;
+            case GameState.PreFlop:
+            case GameState.Flop:
+            case GameState.Turn:
+            case GameState.River:
+                if (pendingActionSeats.Count > 0)
+                {
+                    if (resultText != null) resultText.text = "Finish the betting round first.";
+                    ProcessNextTurn();
+                    return;
+                }
+                AdvanceAfterBettingRound();
+                break;
+            case GameState.End:
+                ResetTable();
+                break;
+        }
+    }
+
+    // ==========================================
+    // 4. 發牌流程與動畫 (Coroutines)
+    // ==========================================
+
+    IEnumerator StartNewGame()
+    {
+        if (isDealingCards) yield break;
+        isDealingCards = true;
+        if (dealButtonObj != null) dealButtonObj.SetActive(false);
+        SetPlayerButtonsInteractable(false);
+        PrepareNewHand();
+
+        if (CountNotFoldedPlayers() < 2)
+        {
+            isDealingCards = false;
+            CheckGameOver();
+            yield break;
+        }
+
+        if (resultText != null) resultText.text = "Dealing Hole Cards...";
+        SetRolesAndPayBlinds();
+
+        bool keepPlayerCardsFaceDown = gameMode == GameMode.LocalMultiplayer;
+        yield return StartCoroutine(MoveAndFlipCard(5, keepPlayerCardsFaceDown));
+        yield return StartCoroutine(MoveAndFlipCard(6, keepPlayerCardsFaceDown));
+
+        for (int i = 1; i < playerList.Count; i++)
+        {
+            if (playerList[i].chips <= 0) continue;
+            yield return StartCoroutine(MoveAndFlipCard(GetHoleCardSlot(i, 0), true));
+            yield return StartCoroutine(MoveAndFlipCard(GetHoleCardSlot(i, 1), true));
+        }
+
+        currentState = GameState.PreFlop;
+        if (resultText != null) resultText.text = "Waiting for bets...";
+        UpdateHoleCardVisibility(-1);
+        isDealingCards = false;
+        StartBettingRound();
+    }
+
+    IEnumerator DealFlop()
+    {
+        if (isDealingCards) yield break;
+        isDealingCards = true;
+        SetPlayerButtonsInteractable(false);
+        if (resultText != null) resultText.text = "Dealing Flop...";
+        yield return StartCoroutine(MoveAndFlipCard(0));
+        yield return StartCoroutine(MoveAndFlipCard(1));
+        yield return StartCoroutine(MoveAndFlipCard(2));
+
+        currentState = GameState.Flop;
+        if (resultText != null) resultText.text = "Waiting for bets...";
+        UpdateHoleCardVisibility(-1);
+        isDealingCards = false;
+        StartBettingRound();
+    }
+
+    IEnumerator DealTurn()
+    {
+        if (isDealingCards) yield break;
+        isDealingCards = true;
+        SetPlayerButtonsInteractable(false);
+        if (resultText != null) resultText.text = "Dealing Turn...";
+        yield return StartCoroutine(MoveAndFlipCard(3));
+
+        currentState = GameState.Turn;
+        if (resultText != null) resultText.text = "Waiting for bets...";
+        UpdateHoleCardVisibility(-1);
+        isDealingCards = false;
+        StartBettingRound();
+    }
+
+    IEnumerator DealRiver()
+    {
+        if (isDealingCards) yield break;
+        isDealingCards = true;
+        SetPlayerButtonsInteractable(false);
+        if (resultText != null) resultText.text = "Dealing River...";
+        yield return StartCoroutine(MoveAndFlipCard(4));
+
+        currentState = GameState.River;
+        if (resultText != null) resultText.text = "Final betting round...";
+        UpdateHoleCardVisibility(-1);
+        isDealingCards = false;
+        StartBettingRound();
+    }
+
+    IEnumerator MoveAndFlipCard(int targetIndex, bool keepFaceDown = false)
+    {
+        if (tableCards == null || targetIndex < 0 || targetIndex >= tableCards.Length || tableCards[targetIndex] == null)
+        {
+            yield break;
+        }
+
+        Image card = tableCards[targetIndex];
+        Vector3 targetPosition = card.transform.position;
+        Vector3 startPosition = deckPosition != null ? deckPosition.position : targetPosition;
+
+        card.transform.position = startPosition;
+        card.gameObject.SetActive(true);
+        card.sprite = cardBackSprite;
+
+        float elapsed = 0f;
+        while (elapsed < dealSpeed)
+        {
+            card.transform.position = Vector3.Lerp(startPosition, targetPosition, elapsed / dealSpeed);
+            elapsed += Time.deltaTime;
+            yield return null;
+        }
+
+        card.transform.position = targetPosition;
+        if (!keepFaceDown)
+        {
+            SetCardSprite(targetIndex, deck[targetIndex]);
+        }
+    }
+
+    void Shuffle()
+    {
+        if (runtimeDeck == null)
+        {
+            runtimeDeck = new Deck();
+        }
+
+        runtimeDeck.Shuffle();
+    }
+
+    private void PrepareNewHand()
+    {
+        runtimeDeck = new Deck();
+        runtimeDeck.Shuffle();
+        communityCards.Clear();
+        playerHoleCards.Clear();
+        handSeats.Clear();
+        pot = 0;
+        currentTableBet = 0;
+        pendingActionSeats.Clear();
+        ClearSeatActionTexts();
+
+        foreach (Player player in playerList)
+        {
+            player.ResetForHand();
+        }
+
+        for (int i = 0; i < 5; i++)
+        {
+            Card card = runtimeDeck.Draw();
+            communityCards.Add(card);
+            AssignCardToSlot(i, card);
+        }
+
+        for (int i = 0; i < playerList.Count; i++)
+        {
+            if (playerList[i].chips > 0)
+            {
+                handSeats.Add(i);
+            }
+
+            Card first = runtimeDeck.Draw();
+            Card second = runtimeDeck.Draw();
+            playerHoleCards.Add(new[] { first, second });
+            AssignCardToSlot(GetHoleCardSlot(i, 0), first);
+            AssignCardToSlot(GetHoleCardSlot(i, 1), second);
+        }
+
+        if (tableCards != null)
+        {
+            foreach (Image cardImage in tableCards)
+            {
+                if (cardImage == null) continue;
+                cardImage.sprite = cardBackSprite;
+                cardImage.gameObject.SetActive(false);
+            }
+        }
+
+        UpdateMoneyUI();
+    }
+
+    // ==========================================
+    // 5. 勝負判斷與解碼器 (Game Logic)
+    // ==========================================
+
+    void CheckWinner()
+    {
+        if (bettingButtonsGroup != null) bettingButtonsGroup.SetActive(false);
+        SetPlayerButtonsInteractable(false);
+        isResolvingRound = true;
+        RestoreAllHoleCardLayouts();
+        if (gameMode == GameMode.LocalMultiplayer) HideAllHoleCards();
+
+        List<int> contenders = GetNotFoldedSeats();
+        if (contenders.Count == 0)
+        {
+            ResetTable();
+            return;
+        }
+
+        if (contenders.Count == 1)
+        {
+            AwardPot(contenders[0], playerList[contenders[0]].playerName + " wins uncontested");
+            return;
+        }
+
+        RevealContenderHoleCards(contenders);
+
+        Dictionary<int, int> contributions = playerList
+            .Select((player, index) => new { index, contribution = player.totalContribution })
+            .ToDictionary(pair => pair.index, pair => pair.contribution);
+        HashSet<int> folded = new HashSet<int>(playerList
+            .Select((player, index) => new { player, index })
+            .Where(pair => pair.player.isFolded)
+            .Select(pair => pair.index));
+        Dictionary<int, HandResult> results = contenders.ToDictionary(seatIndex => seatIndex, EvaluateSeatHand);
+        Dictionary<int, int> payouts = PotManager.SplitShowdownPots(contributions, results, folded);
+
+        foreach (var payout in payouts)
+        {
+            if (payout.Value > 0)
+            {
+                playerList[payout.Key].chips += payout.Value;
+            }
+        }
+
+        int bestSeat = results.OrderByDescending(pair => pair.Value).First().Key;
+        string winnerSummary = string.Join(", ", payouts.Where(pair => pair.Value > 0).Select(pair => $"{playerList[pair.Key].playerName} +${pair.Value}"));
+        if (resultText != null)
+        {
+            resultText.text = $"{winnerSummary}\nBest hand: {results[bestSeat].Category}";
+        }
+
+        pot = 0;
+        currentState = GameState.End;
+        if (dealButtonObj != null) dealButtonObj.SetActive(true);
+        HidePassAndPlayOverlay();
+        UpdateMoneyUI();
+        CheckBankruptcy();
+        isResolvingRound = false;
+    }
+
+    void CheckBankruptcy()
+    {
+        if (playerList.Count == 0) return;
+
+        if (gameMode == GameMode.PlayerVsAI && playerList[0].chips <= 0)
+        {
+            if (gameOverPanel != null) gameOverPanel.SetActive(true);
+        }
+
+        if (gameMode == GameMode.LocalMultiplayer)
+        {
+            UpdateSeatListDisplay();
+            return;
+        }
+
+        for (int i = 1; i < playerList.Count; i++)
+        {
+            if (playerList[i].chips <= 0 && aiSeatObjects != null && i - 1 < aiSeatObjects.Length && aiSeatObjects[i - 1] != null)
+            {
+                aiSeatObjects[i - 1].SetActive(false);
+            }
+        }
+    }
+
+    int EvaluatePlayerHand(int playerIndex)
+    {
+        if (playerIndex < 0 || playerIndex >= playerHoleCards.Count || communityCards.Count < 5)
+        {
+            return EstimateSeatStrength(playerIndex) * 100;
+        }
+
+        HandResult result = EvaluateSeatHand(playerIndex);
+        int score = ((int)result.Category) * 100000;
+        int multiplier = 1000;
+        foreach (int tieBreaker in result.TieBreakers)
+        {
+            score += tieBreaker * multiplier;
+            multiplier = Mathf.Max(1, multiplier / 10);
+        }
+        return score;
+    }
+
+    public void CheckGameOver()
+    {
+        int activePlayers = playerList.Count(player => player.chips > 0);
+        if (activePlayers <= 1 && playerList.Count > 1)
+        {
+            Player winner = playerList.FirstOrDefault(player => player.chips > 0);
+            if (gameMode == GameMode.LocalMultiplayer)
+            {
+                ShowEndScreen(winner != null ? winner.playerName + " wins the game!" : "Game Over");
+                return;
+            }
+
+            ShowEndScreen(winner != null && !winner.isAI
+                ? "CONGRATULATIONS!\nYou are the Champion!"
+                : "GAME OVER\nYou ran out of chips!");
+        }
+    }
+
+    void ShowEndScreen(string message)
+    {
+        if (gameEndPanel != null)
+        {
+            gameEndPanel.SetActive(true);
+            if (gameEndText != null) gameEndText.text = message;
+        }
+    }
+
+    public void ReturnToMainMenu()
+    {
+        Time.timeScale = 1f;
+        SceneManager.LoadScene("MainMenu");
+    }
+
+    private void AdvanceAfterBettingRound()
+    {
+        if (isResolvingRound || isDealingCards) return;
+        ResetMultiplayerCardPresentation();
+        RestoreAllHoleCardLayouts();
+        pendingActionSeats.Clear();
+        SetPlayerButtonsInteractable(false);
+        if (bettingButtonsGroup != null) bettingButtonsGroup.SetActive(false);
+        HidePassAndPlayOverlay();
+
+        switch (currentState)
+        {
             case GameState.PreFlop:
                 StartCoroutine(DealFlop());
                 break;
@@ -491,337 +892,877 @@ for (int i = 0; i < count; i++)
             case GameState.Turn:
                 StartCoroutine(DealRiver());
                 break;
-            case GameState.End:
-                ResetTable();
+            case GameState.River:
+                CheckWinner();
                 break;
         }
     }
 
-
-    // ==========================================
-    // 4. 發牌流程與動畫 (Coroutines)
-    // ==========================================
-
-    IEnumerator StartNewGame()
+    private void AwardCurrentPotToLastPlayer()
     {
-        dealButtonObj.SetActive(false); 
-        SetPlayerButtonsInteractable(false); 
+        int winnerSeat = GetNotFoldedSeats().FirstOrDefault();
+        AwardPot(winnerSeat, playerList[winnerSeat].playerName + " wins uncontested");
+    }
 
-        Shuffle(); 
-        resultText.text = "Dealing Hole Cards...";
-        
-        SetRolesAndPayBlinds(); // 新增：每次發牌前先處理莊家輪替和盲注扣款
-
-        // 1. 先發玩家的兩張底牌
-        yield return StartCoroutine(MoveAndFlipCard(5)); 
-        yield return StartCoroutine(MoveAndFlipCard(6)); 
-        
-        //  2. 動態發牌給 AI (資工系的迴圈魔法！)
-        int aiCount = MainMenuController.aiCount; // 取得主選單設定的人數
-        for (int i = 0; i < aiCount; i++)
+    private void AwardPot(int winnerSeat, string message)
+    {
+        isResolvingRound = true;
+        RestoreAllHoleCardLayouts();
+        if (gameMode == GameMode.LocalMultiplayer) HideAllHoleCards();
+        if (aiTurnCoroutine != null)
         {
-            // 新增這行防呆：如果這個 AI 已經破產 (沒錢了)，就直接跳過，不發牌給他！
-            // (注意：陣列裡的 playerList，AI 是從 1 開始，所以是 i + 1)
-            if (playerList[i + 1].chips <= 0) continue;
-            
-            // 算出這個 AI 的兩張牌在陣列裡的 Index
-            // AI 1 (i=0) -> 7, 8
-            // AI 2 (i=1) -> 9, 10 ...依此類推
-            int cardOneIndex = 7 + (i * 2);
-            int cardTwoIndex = 8 + (i * 2);
-
-            yield return StartCoroutine(MoveAndFlipCard(cardOneIndex, true)); // 發第一張 (蓋牌)
-            yield return StartCoroutine(MoveAndFlipCard(cardTwoIndex, true)); // 發第二張 (蓋牌)
-        }
-        
-        currentState = GameState.PreFlop;
-        resultText.text = "Waiting for bets...";
-        StartBettingRound(); // 開始第一輪下注
-    }
-    IEnumerator DealFlop()
-    {
-        SetPlayerButtonsInteractable(false);
-
-        resultText.text = "Dealing Flop...";
-        yield return StartCoroutine(MoveAndFlipCard(0)); // 公牌 1
-        yield return StartCoroutine(MoveAndFlipCard(1)); // 公牌 2
-        yield return StartCoroutine(MoveAndFlipCard(2)); // 公牌 3
-        
-        currentState = GameState.Flop;
-        resultText.text = "Waiting for bets...";
-        SetPlayerButtonsInteractable(true);
-    }
-
-    IEnumerator DealTurn()
-    {
-        SetPlayerButtonsInteractable(false); 
-
-        resultText.text = "Dealing Turn...";
-        yield return StartCoroutine(MoveAndFlipCard(3)); // 公牌 4
-        
-        currentState = GameState.Turn;
-        resultText.text = "Waiting for bets...";
-        SetPlayerButtonsInteractable(true); 
-    }
-
-    IEnumerator DealRiver()
-    {
-        SetPlayerButtonsInteractable(false); 
-
-        resultText.text = "Dealing River...";
-        yield return StartCoroutine(MoveAndFlipCard(4)); // 發最後一張公牌
-        
-        // 🌟 新增：用迴圈把「有上桌的 AI」的底牌全部翻開
-        int aiCount = MainMenuController.aiCount;
-        for (int i = 0; i < aiCount; i++)
-        {
-            // 🛑 新增這行防呆：如果這個 AI 已經破產 (沒錢了)，就直接跳過，不發牌給他！
-            if (playerList[i + 1].chips <= 0) continue;
-
-            int cardOneIndex = 7 + (i * 2);
-            int cardTwoIndex = 8 + (i * 2);
-            
-            // 翻開正面
-            tableCards[cardOneIndex].sprite = cardSprites[deck[cardOneIndex]];
-            tableCards[cardTwoIndex].sprite = cardSprites[deck[cardTwoIndex]];
+            StopCoroutine(aiTurnCoroutine);
+            aiTurnCoroutine = null;
         }
 
-        CheckWinner(); 
+        playerList[winnerSeat].chips += pot;
+        if (resultText != null) resultText.text = $"{message} (+${pot})";
+        pot = 0;
         currentState = GameState.End;
-        dealButtonObj.SetActive(true); 
-    }
-    IEnumerator MoveAndFlipCard(int targetIndex, bool keepFaceDown = false)
-    {
-        Image card = tableCards[targetIndex];
-        Vector3 targetPosition = card.transform.position;
-        
-        card.transform.position = deckPosition.position;
-        card.gameObject.SetActive(true);
-        card.sprite = cardBackSprite;
-
-        float elapsed = 0f;
-        while (elapsed < dealSpeed)
-        {
-            card.transform.position = Vector3.Lerp(deckPosition.position, targetPosition, elapsed / dealSpeed);
-            elapsed += Time.deltaTime;
-            yield return null;
-        }
-        
-        card.transform.position = targetPosition;
-        if(!keepFaceDown)
-        {
-            card.sprite = cardSprites[deck[targetIndex]];
-        }
-       
-    }
-
-    void Shuffle()
-    {
-        for (int i = 0; i < deck.Length; i++)
-        {
-            int temp = deck[i];
-            int randomIndex = Random.Range(i, deck.Length);
-            deck[i] = deck[randomIndex];
-            deck[randomIndex] = temp;
-        }
-    }
-
-
-    // ==========================================
-    // 5. 勝負判斷與解碼器 (Game Logic)
-    // ==========================================
-
-    void CheckWinner()
-    {
+        isDealingCards = false;
+        pendingActionSeats.Clear();
+        SetPlayerButtonsInteractable(false);
         if (bettingButtonsGroup != null) bettingButtonsGroup.SetActive(false);
-
-        int aiCount = MainMenuController.aiCount;
-        int bestScore = -1;       // 記錄目前的最高分
-        int winnerIndex = -1;     // 記錄最高分是誰 (0 是玩家，1~6 是 AI)
-
-        // 🌟 1. 迴圈掃描所有上桌的人 (i=0 是你，i=1~aiCount 是 AI)
-        for (int i = 0; i <= aiCount; i++)
-        {
-            if (playerList[i].chips <= 0 || playerList[i].isFolded) continue;
-            // 稍後我們要寫一個 EvaluatePlayerHand 函式，專門用來打分數
-            int currentScore = EvaluatePlayerHand(i); 
-
-            Debug.Log(playerList[i].playerName + " 的牌型分數是: " + currentScore);
-
-            // 如果這個人的分數比目前的最高分還高，他就暫時是贏家
-            if (currentScore > bestScore)
-            {
-                bestScore = currentScore;
-                winnerIndex = i;
-            }
-        }
-
-        // 🌟 2. 宣布贏家並分發獎金
-        string winnerName = playerList[winnerIndex].playerName;
-        Debug.Log("🏆 贏家出爐：" + winnerName + " 贏得了 $" + pot);
-        resultText.text = "Winner: " + winnerName + " (+$" + pot + ")";
-
-        // 把底池的錢加給贏家
-        playerList[winnerIndex].chips += pot;
-        pot = 0; // 底池歸零
-
-        // 🌟 3. 更新畫面上的錢包
+        if (dealButtonObj != null) dealButtonObj.SetActive(true);
+        HidePassAndPlayOverlay();
         UpdateMoneyUI();
-
-        // 🌟 分完錢更新完畫面後，立刻檢查有沒有人破產！
         CheckBankruptcy();
+        isResolvingRound = false;
     }
 
-void CheckBankruptcy()
+    private HandResult EvaluateSeatHand(int seatIndex)
     {
-        // 1. 檢查玩家是否破產
-        if (playerList[0].chips <= 0)
+        List<Card> cards = new List<Card>(7);
+        cards.AddRange(communityCards);
+        cards.AddRange(playerHoleCards[seatIndex]);
+        return HandEvaluator.Evaluate(cards);
+    }
+
+    private int EstimateSeatStrength(int seatIndex)
+    {
+        if (seatIndex < 0 || seatIndex >= playerHoleCards.Count) return 0;
+
+        List<Card> knownCards = new List<Card>();
+        knownCards.AddRange(playerHoleCards[seatIndex]);
+        knownCards.AddRange(communityCards);
+
+        if (knownCards.Count >= 5)
         {
-            Debug.Log("Game Over! 玩家破產了！");
-            // 顯示 Game Over UI
-            if (gameOverPanel != null) 
-            {
-                gameOverPanel.SetActive(true);
-            }
+            HandResult result = HandEvaluator.Evaluate(knownCards);
+            return ((int)result.Category * 10) + Mathf.Clamp(result.TieBreakers[0] - 2, 0, 12);
         }
 
-        // 2. 檢查 AI 是否破產 (把它們踢出牌桌)
-        int aiCount = MainMenuController.aiCount;
-        for (int i = 1; i <= aiCount; i++)
+        Card first = playerHoleCards[seatIndex][0];
+        Card second = playerHoleCards[seatIndex][1];
+        int high = Mathf.Max(first.RankValue, second.RankValue);
+        int score = high >= (int)Rank.Ace ? 45 : high >= (int)Rank.King ? 38 : high >= (int)Rank.Queen ? 32 : 24;
+        if (first.Rank == second.Rank) score += 35;
+        if (first.Suit == second.Suit) score += 8;
+        if (Mathf.Abs(first.RankValue - second.RankValue) == 1) score += 6;
+        return Mathf.Clamp(score, 0, 100);
+    }
+
+    private void ResetPendingActionAfterRaise(int raiserSeat)
+    {
+        pendingActionSeats.Clear();
+        foreach (int seatIndex in GetActiveSeatsForAction())
         {
-            if (playerList[i].chips <= 0)
+            if (seatIndex != raiserSeat)
             {
-                Debug.Log(playerList[i].playerName + " 破產被踢出局了！");
-                
-                // 隱藏該 AI 的座位 (注意：名單上的 i=1，對應座位陣列是 0)
-                if (aiSeatObjects[i - 1] != null)
-                {
-                    aiSeatObjects[i - 1].SetActive(false);
-                }
+                pendingActionSeats.Add(seatIndex);
             }
         }
     }
-    int EvaluatePlayerHand(int playerIndex)
+
+    private string FormatCallAction(Player actor, int paid)
     {
-        // === 1. 收集 7 張牌 ===
-        int[] sevenCards = new int[7];
-        for (int i = 0; i < 5; i++) sevenCards[i] = deck[i];
+        if (paid == 0) return "Check";
+        return actor.isAllIn ? "All-in $" + actor.currentBet : "Call $" + paid;
+    }
 
-        int holeCard1Index = 5 + (playerIndex * 2);
-        int holeCard2Index = 6 + (playerIndex * 2);
-        sevenCards[5] = deck[holeCard1Index];
-        sevenCards[6] = deck[holeCard2Index];
-
-        // === 2. 直方圖統計 ===
-        int[] rankCounts = new int[13]; 
-        int[] suitCounts = new int[4];  
-        
-        for (int i = 0; i < 7; i++)
+    private void CacheSeatListReferences()
+    {
+        if (aiSeatObjects == null)
         {
-            int cardID = sevenCards[i];
-            rankCounts[cardID % 13]++; 
-            suitCounts[cardID / 13]++; 
+            seatNameTexts = null;
+            seatBackgroundImages = null;
+            seatDefaultColors = null;
+            return;
         }
 
-        // === 3. 你的特徵判斷邏輯 (升級版：尋找最大特徵值 & 順子) ===
-        int pairs = 0, threes = 0, fours = 0;
-        
-        // 🌟 新增的記憶體：用來記住是「誰」湊成對子/三條/鐵支的
-        int pairRank = 0, threeRank = 0, fourRank = 0; 
-        int highCard = 0; // 順便記住全場最大的一張牌
-
-        for (int i = 0; i < 13; i++) // 從 0(數字2) 掃到 12(數字A)
+        if (seatNameTexts != null && seatNameTexts.Length == aiSeatObjects.Length)
         {
-            if (rankCounts[i] > 0) 
+            return;
+        }
+
+        seatNameTexts = new TextMeshProUGUI[aiSeatObjects.Length];
+        seatBackgroundImages = new Image[aiSeatObjects.Length];
+        seatDefaultColors = new Color[aiSeatObjects.Length];
+        for (int i = 0; i < aiSeatObjects.Length; i++)
+        {
+            GameObject seat = aiSeatObjects[i];
+            if (seat == null) continue;
+
+            TextMeshProUGUI[] texts = seat.GetComponentsInChildren<TextMeshProUGUI>(true);
+            seatNameTexts[i] = texts.FirstOrDefault(text => text != null && text.gameObject.name == "AI_Name");
+            seatBackgroundImages[i] = seat.GetComponent<Image>();
+            if (seatBackgroundImages[i] == null)
             {
-                highCard = i; // 因為是從小掃到大，最後留下來的一定是最大的牌
+                seatBackgroundImages[i] = seat.GetComponentInChildren<Image>(true);
+            }
+            seatDefaultColors[i] = seatBackgroundImages[i] != null ? seatBackgroundImages[i].color : Color.clear;
+        }
+    }
+
+    private void UpdateTopPlayerInfo()
+    {
+        if (playerMoneyText == null || playerList.Count == 0) return;
+
+        int infoSeat = gameMode == GameMode.LocalMultiplayer ? GetCurrentInfoSeat() : 0;
+        if (infoSeat < 0 || infoSeat >= playerList.Count)
+        {
+            playerMoneyText.text = "";
+            return;
+        }
+
+        playerMoneyText.text = playerList[infoSeat].playerName + " Chips: $" + playerList[infoSeat].chips;
+    }
+
+    private void UpdateSeatListDisplay()
+    {
+        if (aiSeatObjects == null) return;
+
+        if (gameMode == GameMode.LocalMultiplayer)
+        {
+            UpdateMultiplayerSeatListDisplay();
+        }
+        else
+        {
+            UpdateAiSeatListDisplay();
+        }
+    }
+
+    private void UpdateAiSeatListDisplay()
+    {
+        for (int row = 0; row < aiSeatObjects.Length; row++)
+        {
+            int playerIndex = row + 1;
+            bool active = playerIndex < playerList.Count && playerList[playerIndex].chips > 0;
+            SetSeatRowActive(row, active);
+            SetSeatRowHighlight(row, false);
+
+            if (!active) continue;
+            SetSeatRowText(row, playerIndex);
+        }
+    }
+
+    private void UpdateMultiplayerSeatListDisplay()
+    {
+        for (int row = 0; row < aiSeatObjects.Length; row++)
+        {
+            int playerIndex = row;
+            bool active = playerIndex < playerList.Count && playerList[playerIndex].chips > 0;
+            SetSeatRowActive(row, active);
+
+            if (!active)
+            {
+                SetSeatRowHighlight(row, false);
+                continue;
             }
 
-            if (rankCounts[i] >= 2) { pairs++; pairRank = i; } // 記住最大對子的數字
-            if (rankCounts[i] >= 3) { threes++; threeRank = i; } // 記住三條的數字
-            if (rankCounts[i] >= 4) { fours++; fourRank = i; }   // 記住鐵支的數字
+            SetSeatRowText(row, playerIndex);
+            SetSeatRowHighlight(row, playerIndex == GetCurrentInfoSeat() && currentState != GameState.End);
+        }
+    }
+
+    private int GetCurrentInfoSeat()
+    {
+        if (currentTurnIndex >= 0 && currentTurnIndex < playerList.Count && playerList[currentTurnIndex].chips > 0)
+        {
+            return currentTurnIndex;
         }
 
-        bool hasFlush = false;
-        for (int i = 0; i < 4; i++) 
+        int fallbackSeat = GetNextSeatWithChips(dealerIndex);
+        return fallbackSeat >= 0 ? fallbackSeat : 0;
+    }
+
+    private void SetSeatRowText(int row, int playerIndex)
+    {
+        if (playerIndex < 0 || playerIndex >= playerList.Count) return;
+
+        if (seatNameTexts != null && row < seatNameTexts.Length && seatNameTexts[row] != null)
         {
-            if (suitCounts[i] >= 5) hasFlush = true;
+            seatNameTexts[row].text = playerList[playerIndex].playerName;
         }
 
-        // 🌟 新增的順子判斷器：尋找連續的 5 個足跡
-        bool hasStraight = false;
-        int consecutive = 0;
-        for (int i = 0; i < 13; i++)
+        if (aiChipsTexts != null && row < aiChipsTexts.Length && aiChipsTexts[row] != null)
         {
-            if (rankCounts[i] > 0)
+            aiChipsTexts[row].text = "$" + playerList[playerIndex].chips;
+        }
+
+        if (aiActionTexts != null && row < aiActionTexts.Length && aiActionTexts[row] != null)
+        {
+            aiActionTexts[row].text = latestSeatActions.TryGetValue(playerIndex, out string actionText) ? actionText : "";
+        }
+    }
+
+    private bool IsAiChipsText(TextMeshProUGUI text)
+    {
+        return aiChipsTexts != null && aiChipsTexts.Any(chipsText => chipsText == text);
+    }
+
+    private void SetSeatRowActive(int row, bool active)
+    {
+        if (row < 0 || aiSeatObjects == null || row >= aiSeatObjects.Length || aiSeatObjects[row] == null) return;
+        aiSeatObjects[row].SetActive(active);
+        if (!active)
+        {
+            ClearSeatRowText(row);
+        }
+    }
+
+    private void SetSeatRowHighlight(int row, bool highlighted)
+    {
+        if (seatBackgroundImages == null || row < 0 || row >= seatBackgroundImages.Length || seatBackgroundImages[row] == null) return;
+        Color defaultColor = seatDefaultColors != null && row < seatDefaultColors.Length ? seatDefaultColors[row] : seatBackgroundImages[row].color;
+        seatBackgroundImages[row].color = highlighted ? activeSeatColor : defaultColor;
+    }
+
+    private void ClearSeatRowText(int row)
+    {
+        if (seatNameTexts != null && row < seatNameTexts.Length && seatNameTexts[row] != null)
+        {
+            seatNameTexts[row].text = "";
+        }
+
+        if (aiChipsTexts != null && row < aiChipsTexts.Length && aiChipsTexts[row] != null)
+        {
+            aiChipsTexts[row].text = "";
+        }
+
+        if (aiActionTexts != null && row < aiActionTexts.Length && aiActionTexts[row] != null)
+        {
+            aiActionTexts[row].text = "";
+        }
+    }
+
+    private void CacheCardLayouts()
+    {
+        if (cardLayoutsCached || tableCards == null) return;
+
+        originalCardLayouts.Clear();
+        for (int i = 0; i < tableCards.Length; i++)
+        {
+            if (tableCards[i] == null) continue;
+            originalCardLayouts[i] = new CardSlotLayout(tableCards[i].rectTransform);
+        }
+
+        cardLayoutsCached = true;
+    }
+
+    private void EnsureHoleCardClickHandlers()
+    {
+        if (holeCardClickHandlersBound || tableCards == null) return;
+
+        for (int slotIndex = 5; slotIndex < tableCards.Length; slotIndex++)
+        {
+            Image cardImage = tableCards[slotIndex];
+            if (cardImage == null) continue;
+
+            cardImage.raycastTarget = true;
+            EventTrigger trigger = cardImage.GetComponent<EventTrigger>();
+            if (trigger == null)
             {
-                consecutive++; // 看到腳印，連續計數器 +1
-                if (consecutive >= 5) hasStraight = true; // 連續 5 個，抓到順子！
+                trigger = cardImage.gameObject.AddComponent<EventTrigger>();
+            }
+
+            trigger.triggers.Clear();
+            int capturedSlotIndex = slotIndex;
+            AddCardPointerEvent(trigger, EventTriggerType.PointerDown, _ => OnHoleCardPointerDown(capturedSlotIndex));
+            AddCardPointerEvent(trigger, EventTriggerType.PointerUp, _ => OnHoleCardPointerUp(capturedSlotIndex));
+            AddCardPointerEvent(trigger, EventTriggerType.PointerExit, _ => OnHoleCardPointerUp(capturedSlotIndex));
+        }
+
+        holeCardClickHandlersBound = true;
+    }
+
+    private void AddCardPointerEvent(EventTrigger trigger, EventTriggerType eventType, UnityEngine.Events.UnityAction<BaseEventData> callback)
+    {
+        EventTrigger.Entry entry = new EventTrigger.Entry { eventID = eventType };
+        entry.callback.AddListener(callback);
+        trigger.triggers.Add(entry);
+    }
+
+    private void OnHoleCardPointerDown(int slotIndex)
+    {
+        if (!CanPeekMultiplayerHoleCard(slotIndex)) return;
+
+        SetCardSprite(slotIndex, deck[slotIndex]);
+    }
+
+    private void OnHoleCardPointerUp(int slotIndex)
+    {
+        if (!CanPeekMultiplayerHoleCard(slotIndex)) return;
+
+        SetCardBack(slotIndex);
+    }
+
+    private bool CanPeekMultiplayerHoleCard(int slotIndex)
+    {
+        if (gameMode != GameMode.LocalMultiplayer) return false;
+        if (currentState == GameState.Start || currentState == GameState.End) return false;
+        if (isDealingCards || isResolvingRound) return false;
+        if (!IsHumanControlledSeat(currentTurnIndex) || !pendingActionSeats.Contains(currentTurnIndex)) return false;
+        if (!IsCurrentTurnHoleCardSlot(slotIndex)) return false;
+        return IsValidCardSlot(slotIndex) && tableCards[slotIndex].gameObject.activeInHierarchy;
+    }
+
+    private void RestoreAllHoleCardLayouts()
+    {
+        if (gameMode != GameMode.LocalMultiplayer) return;
+        CacheCardLayouts();
+
+        for (int seatIndex = 0; seatIndex < playerList.Count; seatIndex++)
+        {
+            RestoreCardLayout(GetHoleCardSlot(seatIndex, 0));
+            RestoreCardLayout(GetHoleCardSlot(seatIndex, 1));
+        }
+    }
+
+    private void RestoreCardLayout(int slotIndex)
+    {
+        if (tableCards == null || slotIndex < 0 || slotIndex >= tableCards.Length || tableCards[slotIndex] == null) return;
+        if (!originalCardLayouts.TryGetValue(slotIndex, out CardSlotLayout layout)) return;
+
+        layout.ApplyTo(tableCards[slotIndex].rectTransform);
+    }
+
+    private void MoveCurrentHoleCardsToMainSeat(int seatIndex)
+    {
+        if (gameMode != GameMode.LocalMultiplayer || seatIndex < 0) return;
+        CacheCardLayouts();
+        if (seatIndex == 0) return;
+
+        MoveCardLayout(GetHoleCardSlot(seatIndex, 0), 5);
+        MoveCardLayout(GetHoleCardSlot(seatIndex, 1), 6);
+    }
+
+    private void MoveCardLayout(int sourceSlotIndex, int targetSlotIndex)
+    {
+        MoveCardLayout(sourceSlotIndex, targetSlotIndex, null);
+    }
+
+    private void MoveCardLayout(int sourceSlotIndex, int targetSlotIndex, Transform parentOverride)
+    {
+        if (tableCards == null) return;
+        if (sourceSlotIndex < 0 || sourceSlotIndex >= tableCards.Length || tableCards[sourceSlotIndex] == null) return;
+        if (!originalCardLayouts.TryGetValue(targetSlotIndex, out CardSlotLayout targetLayout)) return;
+
+        Image sourceCard = tableCards[sourceSlotIndex];
+        targetLayout.ApplyTo(sourceCard.rectTransform, parentOverride);
+        sourceCard.gameObject.SetActive(true);
+        sourceCard.transform.SetAsLastSibling();
+    }
+
+    private void MoveHoleCardsToLeftSeat(int seatIndex)
+    {
+        int firstSourceSlot = GetHoleCardSlot(seatIndex, 0);
+        int secondSourceSlot = GetHoleCardSlot(seatIndex, 1);
+        int firstTargetSlot = GetLeftCardSlot(seatIndex, 0);
+        int secondTargetSlot = GetLeftCardSlot(seatIndex, 1);
+        if (!IsValidCardSlot(firstTargetSlot) || !IsValidCardSlot(secondTargetSlot)) return;
+
+        MoveCardLayout(firstSourceSlot, firstTargetSlot);
+
+        Transform secondParent = null;
+        if (originalCardLayouts.TryGetValue(secondTargetSlot, out CardSlotLayout secondTargetLayout)
+            && tableCards[firstTargetSlot] != null
+            && secondTargetLayout.Parent == tableCards[firstTargetSlot].transform)
+        {
+            secondParent = tableCards[firstSourceSlot].transform;
+        }
+
+        MoveCardLayout(secondSourceSlot, secondTargetSlot, secondParent);
+    }
+
+    private void PrepareMultiplayerPlayerTurn(int seatIndex)
+    {
+        HidePassAndPlayOverlay();
+        RestoreAllHoleCardLayouts();
+        UpdateMoneyUI();
+        UpdateHoleCardVisibility(seatIndex);
+        SetPlayerButtonsInteractable(true);
+        UpdateRaiseUI();
+    }
+
+    private void ResetMultiplayerCardPresentation()
+    {
+        if (gameMode != GameMode.LocalMultiplayer) return;
+        RestoreAllHoleCardLayouts();
+        for (int seatIndex = 0; seatIndex < playerList.Count; seatIndex++)
+        {
+            SetHoleCardsFaceDown(seatIndex);
+        }
+        HideAllHoleCards();
+    }
+
+    private bool IsCurrentTurnHoleCardSlot(int slotIndex)
+    {
+        if (currentTurnIndex < 0 || currentTurnIndex >= playerList.Count) return false;
+        return slotIndex == GetHoleCardSlot(currentTurnIndex, 0)
+            || slotIndex == GetHoleCardSlot(currentTurnIndex, 1);
+    }
+
+    private void ShowPassAndPlayOverlay(int seatIndex)
+    {
+        pendingPassAndPlaySeat = seatIndex;
+        RestoreAllHoleCardLayouts();
+        UpdateHoleCardVisibility(-1);
+        SetPlayerButtonsInteractable(false);
+        EnsurePassAndPlayOverlay();
+
+        if (passAndPlayOverlay == null)
+        {
+            UpdateHoleCardVisibility(seatIndex);
+            SetPlayerButtonsInteractable(true);
+            UpdateRaiseUI();
+            return;
+        }
+
+        if (passAndPlayText != null)
+        {
+            passAndPlayText.text = "Pass device to\n" + playerList[seatIndex].playerName;
+        }
+
+        if (passAndPlayOverlay != null)
+        {
+            passAndPlayOverlay.SetActive(true);
+            passAndPlayOverlay.transform.SetAsLastSibling();
+        }
+    }
+
+    public void ConfirmPassAndPlayTurn()
+    {
+        if (pendingPassAndPlaySeat != currentTurnIndex) return;
+
+        HidePassAndPlayOverlay();
+        RestoreAllHoleCardLayouts();
+        MoveCurrentHoleCardsToMainSeat(currentTurnIndex);
+        UpdateHoleCardVisibility(currentTurnIndex);
+        SetPlayerButtonsInteractable(true);
+        UpdateRaiseUI();
+
+        if (resultText != null)
+        {
+            resultText.text = playerList[currentTurnIndex].playerName + "'s turn";
+        }
+
+        UpdateMoneyUI();
+    }
+
+    private bool IsPassAndPlayOverlayActive()
+    {
+        return passAndPlayOverlay != null && passAndPlayOverlay.activeSelf;
+    }
+
+    private void HidePassAndPlayOverlay()
+    {
+        pendingPassAndPlaySeat = -1;
+        if (passAndPlayOverlay != null)
+        {
+            passAndPlayOverlay.SetActive(false);
+        }
+    }
+
+    private void EnsurePassAndPlayOverlay()
+    {
+        if (passAndPlayOverlay != null) return;
+
+        Canvas canvas = FindObjectOfType<Canvas>();
+        if (canvas == null) return;
+
+        passAndPlayOverlay = new GameObject("PassAndPlayOverlay", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+        RectTransform overlayRect = passAndPlayOverlay.GetComponent<RectTransform>();
+        overlayRect.SetParent(canvas.transform, false);
+        overlayRect.anchorMin = Vector2.zero;
+        overlayRect.anchorMax = Vector2.one;
+        overlayRect.offsetMin = Vector2.zero;
+        overlayRect.offsetMax = Vector2.zero;
+        Image overlayImage = passAndPlayOverlay.GetComponent<Image>();
+        overlayImage.color = new Color(0f, 0f, 0f, 0.88f);
+
+        GameObject panel = new GameObject("Panel", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image));
+        RectTransform panelRect = panel.GetComponent<RectTransform>();
+        panelRect.SetParent(passAndPlayOverlay.transform, false);
+        panelRect.anchorMin = new Vector2(0.5f, 0.5f);
+        panelRect.anchorMax = new Vector2(0.5f, 0.5f);
+        panelRect.sizeDelta = new Vector2(560f, 300f);
+        panelRect.anchoredPosition = Vector2.zero;
+        panel.GetComponent<Image>().color = new Color(0.08f, 0.1f, 0.14f, 0.96f);
+
+        GameObject textObject = new GameObject("Message", typeof(RectTransform), typeof(CanvasRenderer), typeof(TextMeshProUGUI));
+        RectTransform textRect = textObject.GetComponent<RectTransform>();
+        textRect.SetParent(panel.transform, false);
+        textRect.anchorMin = new Vector2(0.08f, 0.42f);
+        textRect.anchorMax = new Vector2(0.92f, 0.88f);
+        textRect.offsetMin = Vector2.zero;
+        textRect.offsetMax = Vector2.zero;
+        passAndPlayText = textObject.GetComponent<TextMeshProUGUI>();
+        passAndPlayText.alignment = TextAlignmentOptions.Center;
+        passAndPlayText.fontSize = 36f;
+        passAndPlayText.color = Color.white;
+        if (resultText != null) passAndPlayText.font = resultText.font;
+
+        GameObject buttonObject = new GameObject("ContinueButton", typeof(RectTransform), typeof(CanvasRenderer), typeof(Image), typeof(Button));
+        RectTransform buttonRect = buttonObject.GetComponent<RectTransform>();
+        buttonRect.SetParent(panel.transform, false);
+        buttonRect.anchorMin = new Vector2(0.25f, 0.12f);
+        buttonRect.anchorMax = new Vector2(0.75f, 0.34f);
+        buttonRect.offsetMin = Vector2.zero;
+        buttonRect.offsetMax = Vector2.zero;
+        buttonObject.GetComponent<Image>().color = new Color(0.18f, 0.44f, 0.78f, 1f);
+        Button continueButton = buttonObject.GetComponent<Button>();
+        continueButton.onClick.AddListener(ConfirmPassAndPlayTurn);
+
+        GameObject buttonTextObject = new GameObject("Text", typeof(RectTransform), typeof(CanvasRenderer), typeof(TextMeshProUGUI));
+        RectTransform buttonTextRect = buttonTextObject.GetComponent<RectTransform>();
+        buttonTextRect.SetParent(buttonObject.transform, false);
+        buttonTextRect.anchorMin = Vector2.zero;
+        buttonTextRect.anchorMax = Vector2.one;
+        buttonTextRect.offsetMin = Vector2.zero;
+        buttonTextRect.offsetMax = Vector2.zero;
+        TextMeshProUGUI buttonText = buttonTextObject.GetComponent<TextMeshProUGUI>();
+        buttonText.text = "Continue";
+        buttonText.alignment = TextAlignmentOptions.Center;
+        buttonText.fontSize = 30f;
+        buttonText.color = Color.white;
+        if (resultText != null) buttonText.font = resultText.font;
+
+        passAndPlayOverlay.SetActive(false);
+    }
+
+    private IEnumerable<int> GetActiveSeatsForAction()
+    {
+        for (int i = 0; i < playerList.Count; i++)
+        {
+            Player player = playerList[i];
+            if (handSeats.Contains(i) && player.chips > 0 && !player.isFolded)
+            {
+                yield return i;
+            }
+        }
+    }
+
+    private List<int> GetSeatsWithChips()
+    {
+        List<int> seats = new List<int>();
+        for (int i = 0; i < playerList.Count; i++)
+        {
+            if (playerList[i].chips > 0) seats.Add(i);
+        }
+        return seats;
+    }
+
+    private List<int> GetNotFoldedSeats()
+    {
+        List<int> seats = new List<int>();
+        for (int i = 0; i < playerList.Count; i++)
+        {
+            if (handSeats.Contains(i) && !playerList[i].isFolded)
+            {
+                seats.Add(i);
+            }
+        }
+        return seats;
+    }
+
+    private int CountNotFoldedPlayers()
+    {
+        return GetNotFoldedSeats().Count;
+    }
+
+    private int GetNextSeatWithChips(int fromSeat)
+    {
+        if (playerList.Count == 0) return -1;
+        for (int offset = 1; offset <= playerList.Count; offset++)
+        {
+            int index = (fromSeat + offset + playerList.Count) % playerList.Count;
+            if (playerList[index].chips > 0) return index;
+        }
+        return -1;
+    }
+
+    private int GetNextActiveSeat(int fromSeat)
+    {
+        if (playerList.Count == 0) return -1;
+        for (int offset = 1; offset <= playerList.Count; offset++)
+        {
+            int index = (fromSeat + offset + playerList.Count) % playerList.Count;
+            if (!playerList[index].isFolded && playerList[index].chips > 0) return index;
+        }
+        return -1;
+    }
+
+    private int FindNextPendingSeat(int preferredSeat)
+    {
+        if (pendingActionSeats.Count == 0) return -1;
+        if (pendingActionSeats.Contains(preferredSeat)) return preferredSeat;
+
+        for (int offset = 1; offset <= playerList.Count; offset++)
+        {
+            int index = (preferredSeat + offset + playerList.Count) % playerList.Count;
+            if (pendingActionSeats.Contains(index)) return index;
+        }
+
+        return pendingActionSeats.First();
+    }
+
+    private bool IsHumanControlledSeat(int seatIndex)
+    {
+        return seatIndex >= 0 && seatIndex < playerList.Count && !playerList[seatIndex].isAI;
+    }
+
+    private int GetManualInputSeat()
+    {
+        if (IsHumanControlledSeat(currentTurnIndex)) return currentTurnIndex;
+        return playerList.Count > 0 && pendingActionSeats.Contains(0) ? 0 : -1;
+    }
+
+    private int GetHoleCardSlot(int playerIndex, int cardOffset)
+    {
+        return playerIndex == 0 ? 5 + cardOffset : 7 + ((playerIndex - 1) * 2) + cardOffset;
+    }
+
+    private void AssignCardToSlot(int slotIndex, Card card)
+    {
+        if (slotIndex >= 0 && slotIndex < deck.Length)
+        {
+            deck[slotIndex] = card.SpriteIndex;
+        }
+    }
+
+    private void SetCardSprite(int slotIndex, int spriteIndex)
+    {
+        if (tableCards == null || cardSprites == null) return;
+        if (slotIndex < 0 || slotIndex >= tableCards.Length || tableCards[slotIndex] == null) return;
+        if (spriteIndex < 0 || spriteIndex >= cardSprites.Length) return;
+        tableCards[slotIndex].sprite = cardSprites[spriteIndex];
+    }
+
+    private void RevealContenderHoleCards(IEnumerable<int> contenders)
+    {
+        foreach (int seatIndex in contenders)
+        {
+            SetHoleCardsActive(seatIndex, true);
+            SetHoleCardsFaceUp(seatIndex);
+        }
+    }
+
+    private void UpdateHoleCardVisibility(int visibleSeat)
+    {
+        if (playerHoleCards.Count == 0) return;
+        if (gameMode == GameMode.LocalMultiplayer)
+        {
+            UpdateMultiplayerHoleCardVisibility(visibleSeat);
+            return;
+        }
+
+        UpdateAiHoleCardVisibility(visibleSeat);
+    }
+
+    private void UpdateAiHoleCardVisibility(int visibleSeat)
+    {
+        for (int seatIndex = 0; seatIndex < playerList.Count; seatIndex++)
+        {
+            if (!handSeats.Contains(seatIndex))
+            {
+                SetHoleCardsActive(seatIndex, false);
+                continue;
+            }
+
+            SetHoleCardsActive(seatIndex, true);
+
+            bool shouldReveal = gameMode == GameMode.PlayerVsAI
+                ? seatIndex == 0
+                : seatIndex == visibleSeat;
+
+            if (shouldReveal && !playerList[seatIndex].isFolded)
+            {
+                SetHoleCardsFaceUp(seatIndex);
             }
             else
             {
-                consecutive = 0; // 腳印斷了，歸零重數
+                SetHoleCardsFaceDown(seatIndex);
             }
         }
-
-        // === 4. 🌟 終極打分系統 (基礎分 + 權重附加分！) ===
-        // 加上權重後，同牌型的玩家就能分出高下了！
-        
-        if (fours > 0) return 8000 + fourRank;                       
-        if (threes > 0 && pairs >= 2) return 7000 + threeRank;       // 葫蘆 
-        if (hasFlush) return 6000 + highCard;                        
-        if (hasStraight) return 5000 + highCard;                     
-        if (threes > 0) return 4000 + threeRank;                     
-        if (pairs >= 2) return 3000 + pairRank;                      
-        if (pairs == 1) return 2000 + pairRank;                      
-        
-        return 1000 + highCard; // 什麼都沒有，比誰的高牌大
     }
 
-public void CheckGameOver()
+    private void UpdateMultiplayerHoleCardVisibility(int activeSeat)
     {
-        int aiCount = MainMenuController.aiCount;
-        int activeAIs = 0;
+        RestoreAllHoleCardLayouts();
+        HideAllHoleCards();
 
-        // 檢查還有多少 AI 有錢
-        for (int i = 1; i <= aiCount; i++)
+        if (IsVisibleMultiplayerSeat(activeSeat))
         {
-            if (playerList[i].chips > 0)
+            MoveCurrentHoleCardsToMainSeat(activeSeat);
+            SetHoleCardsActive(activeSeat, true);
+            SetHoleCardsFaceDown(activeSeat);
+        }
+
+        ShowMultiplayerLeftHoleCards(activeSeat);
+    }
+
+    private void ShowMultiplayerLeftHoleCards(int activeSeat)
+    {
+        for (int seatIndex = 0; seatIndex < playerList.Count; seatIndex++)
+        {
+            if (seatIndex == activeSeat || !IsVisibleMultiplayerSeat(seatIndex)) continue;
+
+            MoveHoleCardsToLeftSeat(seatIndex);
+            SetHoleCardsActive(seatIndex, true);
+            SetHoleCardsFaceDown(seatIndex);
+        }
+    }
+
+    private void HideAllHoleCards()
+    {
+        for (int seatIndex = 0; seatIndex < playerList.Count; seatIndex++)
+        {
+            SetHoleCardsActive(seatIndex, false);
+        }
+    }
+
+    private bool IsVisibleMultiplayerSeat(int seatIndex)
+    {
+        return seatIndex >= 0
+            && seatIndex < playerList.Count
+            && handSeats.Contains(seatIndex)
+            && !playerList[seatIndex].isFolded;
+    }
+
+    private int GetLeftCardSlot(int row, int cardOffset)
+    {
+        return 7 + (row * 2) + cardOffset;
+    }
+
+    private bool IsValidCardSlot(int slotIndex)
+    {
+        return tableCards != null
+            && slotIndex >= 0
+            && slotIndex < tableCards.Length
+            && tableCards[slotIndex] != null;
+    }
+
+    private void SetHoleCardsFaceUp(int seatIndex)
+    {
+        int firstSlot = GetHoleCardSlot(seatIndex, 0);
+        int secondSlot = GetHoleCardSlot(seatIndex, 1);
+        SetCardSprite(firstSlot, deck[firstSlot]);
+        SetCardSprite(secondSlot, deck[secondSlot]);
+    }
+
+    private void SetHoleCardsFaceDown(int seatIndex)
+    {
+        int firstSlot = GetHoleCardSlot(seatIndex, 0);
+        int secondSlot = GetHoleCardSlot(seatIndex, 1);
+        SetCardBack(firstSlot);
+        SetCardBack(secondSlot);
+    }
+
+    private void SetHoleCardsActive(int seatIndex, bool active)
+    {
+        SetCardSlotActive(GetHoleCardSlot(seatIndex, 0), active);
+        SetCardSlotActive(GetHoleCardSlot(seatIndex, 1), active);
+    }
+
+    private void SetCardBack(int slotIndex)
+    {
+        if (tableCards == null || slotIndex < 0 || slotIndex >= tableCards.Length || tableCards[slotIndex] == null) return;
+        tableCards[slotIndex].sprite = cardBackSprite;
+    }
+
+    private void SetCardSlotActive(int slotIndex, bool active)
+    {
+        if (tableCards == null || slotIndex < 0 || slotIndex >= tableCards.Length || tableCards[slotIndex] == null) return;
+        tableCards[slotIndex].gameObject.SetActive(active);
+    }
+
+    private void SetSeatActionText(int seatIndex, string text)
+    {
+        if (seatIndex < 0 || seatIndex >= playerList.Count) return;
+
+        latestSeatActions[seatIndex] = text;
+        UpdateSeatListDisplay();
+
+        if (gameMode == GameMode.PlayerVsAI && seatIndex > 0 && aiActionTexts != null)
+        {
+            int textIndex = seatIndex - 1;
+            if (textIndex >= 0 && textIndex < aiActionTexts.Length && aiActionTexts[textIndex] != null)
             {
-                activeAIs++;
+                aiActionTexts[textIndex].text = text;
+            }
+        }
+    }
+
+    private void ClearSeatActionTexts()
+    {
+        latestSeatActions.Clear();
+
+        if (aiActionTexts != null)
+        {
+            foreach (TextMeshProUGUI text in aiActionTexts)
+            {
+                if (text != null) text.text = "";
             }
         }
 
-        // 情況 A：所有 AI 都破產了 -> 玩家大獲全勝
-        if (activeAIs == 0)
-        {
-            ShowEndScreen("CONGRATULATIONS!\nYou are the Champion!");
-        }
-        // 情況 B：玩家自己沒錢了 -> 遊戲結束
-        else if (playerList[0].chips <= 0)
-        {
-            ShowEndScreen("GAME OVER\nYou ran out of chips!");
-        }
+        UpdateSeatListDisplay();
     }
 
-    // 顯示結算畫面
-    void ShowEndScreen(string message)
+    private readonly struct CardSlotLayout
     {
-        if (gameEndPanel != null)
+        private readonly Transform parent;
+        private readonly int siblingIndex;
+        private readonly Vector2 anchorMin;
+        private readonly Vector2 anchorMax;
+        private readonly Vector2 anchoredPosition;
+        private readonly Vector2 sizeDelta;
+        private readonly Vector2 pivot;
+        private readonly Vector3 localScale;
+        private readonly Quaternion localRotation;
+
+        public CardSlotLayout(RectTransform rectTransform)
         {
-            gameEndPanel.SetActive(true);
-            gameEndText.text = message;
+            parent = rectTransform.parent;
+            siblingIndex = rectTransform.GetSiblingIndex();
+            anchorMin = rectTransform.anchorMin;
+            anchorMax = rectTransform.anchorMax;
+            anchoredPosition = rectTransform.anchoredPosition;
+            sizeDelta = rectTransform.sizeDelta;
+            pivot = rectTransform.pivot;
+            localScale = rectTransform.localScale;
+            localRotation = rectTransform.localRotation;
         }
-    }
 
-   
+        public void ApplyTo(RectTransform rectTransform)
+        {
+            ApplyTo(rectTransform, null);
+        }
 
-    // 🌟 給「回到主選單」按鈕用的功能
-    public void ReturnToMainMenu()
-    {
-        // 括號裡面的字串必須跟你首頁場景的名稱一模一樣！
-        SceneManager.LoadScene("MainMenu"); 
-        // 或者如果你喜歡用編號的方式載入場景，也可以這樣寫：
-        UnityEngine.SceneManagement.SceneManager.LoadScene("MainMenu");
+        public void ApplyTo(RectTransform rectTransform, Transform parentOverride)
+        {
+            Transform targetParent = parentOverride != null ? parentOverride : parent;
+            rectTransform.SetParent(targetParent, false);
+            rectTransform.SetSiblingIndex(Mathf.Min(siblingIndex, targetParent != null ? targetParent.childCount - 1 : siblingIndex));
+            rectTransform.anchorMin = anchorMin;
+            rectTransform.anchorMax = anchorMax;
+            rectTransform.anchoredPosition = anchoredPosition;
+            rectTransform.sizeDelta = sizeDelta;
+            rectTransform.pivot = pivot;
+            rectTransform.localScale = localScale;
+            rectTransform.localRotation = localRotation;
+        }
+
+        public Transform Parent => parent;
     }
 }
